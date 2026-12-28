@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import AgentSetupWizard from '@/components/dashboard/wizard/AgentSetupWizard'
 import ConnectChannelStep from '@/components/dashboard/wizard/ConnectChannelStep'
 import CompanionStep from '@/components/dashboard/wizard/CompanionStep'
+import WebChatPanel from '@/components/dashboard/webchat/WebChatPanel'
 
 interface Agent {
   id: string
@@ -25,7 +26,7 @@ const STATUS_COLORS: Record<string, string> = {
   error: 'bg-red-500/10 border-red-500/20 text-red-400',
 }
 
-type ExpandedPanel = 'channels' | 'companion' | null
+type ExpandedPanel = 'channels' | 'companion' | 'webchat' | null
 
 export default function AgentsPage() {
   const [agents, setAgents] = useState<Agent[]>([])
@@ -221,9 +222,14 @@ export default function AgentsPage() {
 
               <div className="flex gap-3 flex-wrap">
                 {agent.status === 'running' && agent.port && (
-                  <a href={`/agent/${agent.id}/`} target="_blank" rel="noopener noreferrer" className="rounded-lg bg-white text-black px-3 py-1.5 text-sm font-medium hover:bg-zinc-100 transition-colors">
+                  <button
+                    onClick={() => togglePanel(agent.id, 'webchat')}
+                    className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                      panel === 'webchat' ? 'bg-zinc-100 text-black' : 'bg-white text-black hover:bg-zinc-100'
+                    }`}
+                  >
                     Open Agent
-                  </a>
+                  </button>
                 )}
                 <button
                   onClick={() => togglePanel(agent.id, 'channels')}
@@ -254,6 +260,11 @@ export default function AgentsPage() {
                 )}
               </div>
 
+              {panel === 'webchat' && (
+                <div className="mt-6 pt-6 border-t border-zinc-800">
+                  <WebChatPanel agentId={agent.id} agentName={agent.name || `Agent ${agent.id.slice(0, 8)}`} />
+                </div>
+              )}
               {panel === 'channels' && (
                 <div className="mt-6 pt-6 border-t border-zinc-800">
                   <ConnectChannelStep agentId={agent.id} onConnected={fetchAgents} />

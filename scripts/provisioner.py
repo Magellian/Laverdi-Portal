@@ -12,6 +12,10 @@ import os
 import hmac
 import hashlib
 import secrets
+import threading
+import queue
+import time
+import contextlib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 HERMES_BIN = "/usr/local/bin/hermes"
@@ -227,6 +231,72 @@ WantedBy=multi-user.target
     run_cmd(f"systemctl enable {dash_service_name}")
     run_cmd(f"systemctl start {dash_service_name}")
 
+def _native_terminal_nginx_lines(_I, _P, _W):
+    """Build the nginx location block for /agent/<id>/native/ -- a
+    stripped-down copy of the real Hermes dashboard: same backend, same
+    auto-login, but with the left nav sidebar hidden via injected CSS and
+    landing straight on the live /chat view (model, tools, session id,
+    full text context -- no other links down the side).
+    """
+    return [
+        "",
+        f"# Hermes Agent - instance {_I} (native terminal)",
+        f"location /agent/{_I}/native/ {{",
+        f"    proxy_pass http://127.0.0.1:{_P}/;",
+        "    proxy_http_version 1.1;",
+        "    proxy_set_header Upgrade $http_upgrade;",
+        '    proxy_set_header Connection "upgrade";',
+        "    proxy_set_header Host $host;",
+        "    proxy_set_header X-Real-IP $remote_addr;",
+        "    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "    proxy_set_header X-Forwarded-Proto $scheme;",
+        "    proxy_read_timeout 86400;",
+        "",
+        f"    proxy_redirect ~^/(?!agent/|_next/|api/|favicon)(.*)$ /agent/{_I}/native/$1;",
+        "",
+        f'    sub_filter "\'/auth/" "\'/agent/{_I}/native/auth/";',
+        f'    sub_filter \'"/auth/"\' \'"/agent/{_I}/native/auth/"\';',
+        f'    sub_filter "href=\'/login" "href=\'/agent/{_I}/native/login";',
+        f'    sub_filter "window.location.assign(\'/" "window.location.assign(\'/agent/{_I}/native/";',
+        f'    sub_filter "src=\'/fonts/" "src=\'/agent/{_I}/native/fonts/";',
+        f'    sub_filter "href=\'/fonts/" "href=\'/agent/{_I}/native/fonts/";',
+        f'    sub_filter "src=\\"/assets/" "src=\\"/agent/{_I}/native/assets/";',
+        f'    sub_filter "href=\\"/assets/" "href=\\"/agent/{_I}/native/assets/";',
+        f'    sub_filter "src=\\"/api/" "src=\\"/agent/{_I}/native/api/";',
+        f'    sub_filter "__HERMES_BASE_PATH__=\\"\\"" "__HERMES_BASE_PATH__=\\"/agent/{_I}/native\\"";',
+        "",
+        # Hide the left nav sidebar + do the same auto-login as the full
+        # dashboard, but always land on the live chat view afterwards.
+        '    sub_filter "</head>" "<style>aside[aria-label=\\"Navigation\\"]{display:none!important}</style>'
+        '<script>document.addEventListener(\\"DOMContentLoaded\\",function(){'
+        'var f=document.querySelector(\\"form[data-provider=basic]\\");'
+        'if(!f)return;'
+        'f.querySelector(\\"input[name=username]\\").value=\\"agent\\";'
+        f'f.querySelector(\\"input[name=password]\\").value=\\"{_W}\\";'
+        'f.addEventListener(\\"submit\\",function(e){'
+        'e.preventDefault();e.stopImmediatePropagation();'
+        f'fetch(\\"/agent/{_I}/native/auth/password-login\\",{{'
+        'method:\\"POST\\",'
+        'headers:{\\"Content-Type\\":\\"application/json\\"},'
+        f'body:JSON.stringify({{provider:\\"basic\\",username:\\"agent\\",password:\\"{_W}\\",next:\\"\\"}}),'
+        'credentials:\\"same-origin\\"'
+        '}).then(function(r){return r.json()}).then(function(d){'
+        f'window.location.href=\\"/agent/{_I}/native/chat\\"'
+        '}).catch(function(){'
+        f'window.location.href=\\"/agent/{_I}/native/chat\\"'
+        '})'
+        '},true);'
+        'setTimeout(function(){'
+        'f.dispatchEvent(new Event(\\"submit\\",{cancelable:true}))'
+        '},100)'
+        '});</script></head>";',
+        "",
+        "    sub_filter_once off;",
+        "    sub_filter_types text/html;",
+        "}",
+    ]
+
+
     # Add nginx proxy route for this instance
     # Build using string concatenation (not f-strings) to avoid escaping hell
     _I = instance_id
@@ -287,12 +357,13 @@ WantedBy=multi-user.target
         "    sub_filter_types text/html;",
         "}",
     ]
+    nginx_lines += _native_terminal_nginx_lines(_I, _P, _W)
     nginx_conf = "\n".join(nginx_lines)
     with open("/etc/nginx/hermes-instances.conf", "a") as f:
         f.write(nginx_conf)
     run_cmd("nginx -t", check=True)
     run_cmd("nginx -s reload", check=False)
-    print(f"[provisioner] Added nginx route for /agent/{instance_id}/")
+    print(f"[provisioner] Added nginx route for /agent/{instance_id}/ (+ native terminal)")
 
     # Notify portal
     try:
@@ -435,6 +506,132 @@ def build_companion_installer(instance_id, pairing_token, base_url="https://lave
     }
 
 
+# Path to the Hermes gateway's own Python venv -- this is the SAME backend
+# process the Node.js TUI and the web dashboard talk to over JSON-RPC
+# (tui_gateway.entry, stdio transport). Driving it directly here means the
+# webchat shares real Hermes session memory with Telegram/Dashboard/TUI,
+# without emulating a terminal or guessing at keystrokes.
+GATEWAY_PYTHON = "/usr/local/lib/hermes-agent/venv/bin/python3"
+
+
+def _webchat_turn(instance_id, message, session_id=None, timeout_s=140):
+    """Submit one message to a user's Hermes agent via the gateway's native
+    JSON-RPC protocol and return {"reply": str, "sessionId": str}.
+
+    session_id (if given) is a STORED Hermes session key (e.g.
+    "20261014_070448_490dc3") to resume -- this is what carries memory
+    across webchat turns and keeps it in sync with Telegram/Dashboard/TUI,
+    since they all resolve to the same on-disk session store. When absent,
+    a new session is created and its stored id is returned for next time.
+    """
+    profile_name = f"user-{instance_id[:10]}"
+    env = dict(os.environ)
+    env["HERMES_HOME"] = f"{HERMES_HOME}/profiles/{profile_name}"
+    env["TERM"] = "xterm-256color"
+
+    proc = subprocess.Popen(
+        [GATEWAY_PYTHON, "-m", "tui_gateway.entry"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env=env, text=True, bufsize=1,
+    )
+
+    lines_q = queue.Queue()
+    _STREAM_CLOSED = object()  # sentinel: the gateway process genuinely exited / closed stdout.
+    # (A plain None from a queue-read timeout means "no line yet, keep waiting" --
+    #  it must NOT be treated the same as the stream actually closing, or every
+    #  ordinary multi-second gap in gateway output -- e.g. model think-time on a
+    #  resumed session with real history -- gets misread as "done, give up".)
+
+    def _reader():
+        for line in proc.stdout:
+            lines_q.put(line)
+        lines_q.put(_STREAM_CLOSED)
+
+    threading.Thread(target=_reader, daemon=True).start()
+
+    def _next_line(timeout):
+        try:
+            return lines_q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def _send(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    try:
+        ready = _next_line(15)
+        if not ready or "gateway.ready" not in ready:
+            raise RuntimeError("hermes gateway did not start")
+
+        if session_id:
+            _send({"jsonrpc": "2.0", "id": 1, "method": "session.resume",
+                   "params": {"session_id": session_id}})
+        else:
+            _send({"jsonrpc": "2.0", "id": 1, "method": "session.create", "params": {}})
+
+        runtime_sid, stored_id = None, session_id
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            line = _next_line(5)
+            if line is _STREAM_CLOSED:
+                break
+            if line is None:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("id") == 1:
+                if "error" in obj:
+                    raise RuntimeError(f"session open failed: {obj['error']}")
+                result = obj.get("result", {})
+                runtime_sid = result.get("session_id")
+                stored_id = result.get("session_key") or result.get("stored_session_id") or session_id
+                break
+        if not runtime_sid:
+            raise RuntimeError("hermes gateway never returned a session id")
+
+        _send({"jsonrpc": "2.0", "id": 2, "method": "prompt.submit",
+               "params": {"session_id": runtime_sid, "text": message}})
+
+        reply = None
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            line = _next_line(5)
+            if line is _STREAM_CLOSED:
+                break
+            if line is None:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            params = obj.get("params") if obj.get("method") == "event" else None
+            if params and params.get("session_id") == runtime_sid:
+                if params.get("type") == "message.complete":
+                    reply = (params.get("payload") or {}).get("text", "")
+                    break
+                if params.get("type") == "error":
+                    detail = params.get("payload") or {}
+                    raise RuntimeError(detail.get("message") or "agent returned an error")
+        if reply is None:
+            raise RuntimeError("timed out waiting for a reply")
+
+        return {"reply": reply, "sessionId": stored_id}
+    finally:
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
 class ProvisionerHandler(BaseHTTPRequestHandler):
     # A client that opens a connection and never finishes sending a
     # request (or just sits there) used to wedge the whole server: the
@@ -473,6 +670,12 @@ class ProvisionerHandler(BaseHTTPRequestHandler):
                     body["instanceId"],
                     body["pairingToken"],
                     body.get("baseUrl", "https://laverdi.tech"),
+                )
+            elif self.path == "/webchat":
+                result = _webchat_turn(
+                    body["instanceId"],
+                    body["message"],
+                    body.get("sessionId"),
                 )
             else:
                 self.send_response(404)
